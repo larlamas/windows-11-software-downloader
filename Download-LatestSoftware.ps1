@@ -1,4 +1,10 @@
 #requires -Version 5.1
+# Hardened edition:
+# - WinGet is optional and disabled by default.
+# - Downloads use retries, redirects, decompression, progress and idle timeouts.
+# - NVIDIA uses an official generic Game Ready lookup and does not inspect hardware.
+# - Files are written through a .partial file before being finalized; retries
+#   resume from that file when the server supports HTTP Range.
 [CmdletBinding()]
 param(
     [string]$Destination,
@@ -6,32 +12,48 @@ param(
     [switch]$List,
     [switch]$ResolveOnly,
     [switch]$Force,
-    [switch]$KeepPartialFiles
+    [switch]$KeepPartialFiles,
+    [switch]$UseWinGet,
+    [ValidateRange(1, 10)]
+    [int]$Retries = 3,
+    [ValidateRange(60, 14400)]
+    [int]$DownloadTimeoutSec = 7200,
+    [ValidateRange(15, 600)]
+    [int]$ReadTimeoutSec = 45
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 if ([string]::IsNullOrWhiteSpace($Destination)) {
-    if ([string]::IsNullOrWhiteSpace($PSScriptRoot)) {
-        # Invoke-Expression has no script directory. Keep remote-run downloads
-        # out of System32 and place them in the signed-in user's Downloads.
-        $Destination = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads\Software-Installers'
-    } else {
-        $Destination = Join-Path $PSScriptRoot 'Downloads'
-    }
+    # Keep downloads out of System32 and use the same location for local and
+    # remote execution: the signed-in user's Downloads folder.
+    $Destination = Join-Path ([Environment]::GetFolderPath('UserProfile')) 'Downloads\Software-Installers'
 }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $script:UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
-$script:TimeoutSec = 12
+$script:TimeoutSec = 45
+$script:ProbeTimeoutSec = 20
+$script:DownloadTimeoutSec = $DownloadTimeoutSec
+$script:RetryCount = $Retries
+$script:ReadTimeoutSec = $ReadTimeoutSec
+$script:UseWinGet = [bool]$UseWinGet
 
 function New-WebClient([int]$TimeoutSec = $script:TimeoutSec) {
     Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
-    $client = New-Object System.Net.Http.HttpClient
-    $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+
+    $handler = [Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $true
+    $handler.AutomaticDecompression =
+        [Net.DecompressionMethods]::GZip -bor
+        [Net.DecompressionMethods]::Deflate
+
+    $client = [Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds([Math]::Max(1, $TimeoutSec))
     $client.DefaultRequestHeaders.UserAgent.ParseAdd($script:UserAgent)
     $client.DefaultRequestHeaders.Accept.ParseAdd('*/*')
+
     return $client
 }
 
@@ -48,8 +70,17 @@ function Set-DownloadReferrer($Client, [string]$Uri) {
 
 function Get-Text([string]$Uri, [int]$TimeoutSec = $script:TimeoutSec) {
     $client = New-WebClient $TimeoutSec
-    try { return $client.GetStringAsync($Uri).GetAwaiter().GetResult() }
-    finally { $client.Dispose() }
+    $response = $null
+
+    try {
+        $response = $client.GetAsync($Uri).GetAwaiter().GetResult()
+        [void]$response.EnsureSuccessStatusCode()
+        return $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    }
+    finally {
+        if ($response) { $response.Dispose() }
+        $client.Dispose()
+    }
 }
 
 function ConvertTo-AbsoluteUri([string]$BaseUri, [string]$Value) {
@@ -80,11 +111,14 @@ function Get-FileNameFromResponse($Response, [string]$FallbackUri) {
 }
 
 function Test-AssetUrl([string]$Uri, [string]$FallbackName) {
-    $client = New-WebClient 6
+    $client = New-WebClient $script:ProbeTimeoutSec
     try {
         Set-DownloadReferrer $client $Uri
-        $request = New-Object System.Net.Http.HttpRequestMessage([Net.Http.HttpMethod]::Get, $Uri)
-        $request.Headers.Range = New-Object Net.Http.Headers.RangeHeaderValue(0, 0)
+        $request = [Net.Http.HttpRequestMessage]::new(
+            [Net.Http.HttpMethod]::Get,
+            $Uri
+        )
+        $request.Headers.Range = [Net.Http.Headers.RangeHeaderValue]::new(0, 0)
         $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
         try {
             if (-not $response.IsSuccessStatusCode) { return $null }
@@ -255,77 +289,101 @@ function Resolve-TechPowerUpInteractive([string]$PageUri, [string]$FileRegex) {
     $client = New-WebClient 30
     try {
         $pageResponse = $client.GetAsync($PageUri).GetAwaiter().GetResult()
-        [void]$pageResponse.EnsureSuccessStatusCode()
-        $html = $pageResponse.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-        $pageResponse.Dispose()
+        try {
+            [void]$pageResponse.EnsureSuccessStatusCode()
+            $html = $pageResponse.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        } finally { $pageResponse.Dispose() }
         $name = Get-LatestMatchingFileName $html $FileRegex
         if (-not $name) { throw "The current file name was not found on TechPowerUp: $PageUri" }
 
+        $escapedName = [regex]::Escape($name)
+        $idPattern = '(?is)<div\s+class=["'']filename["''][^>]*>\s*' +
+            $escapedName +
+            '\s*</div>.*?<form[^>]*download-version-form[^>]*>.*?<input[^>]*name=["'']id["''][^>]*value=["''](?<id>[0-9]+)'
+        $versionMatch = [regex]::Match($html, $idPattern)
+        if (-not $versionMatch.Success) {
+            throw "The current TechPowerUp version id was not found: $name"
+        }
+        $versionId = $versionMatch.Groups['id'].Value
+
         # First POST selects the current version and returns the live mirror list.
-        $selectContent = New-Object Net.Http.StringContent('id=', [Text.Encoding]::UTF8, 'application/x-www-form-urlencoded')
+        $selectContent = [Net.Http.StringContent]::new("id=$versionId", [Text.Encoding]::UTF8, 'application/x-www-form-urlencoded')
         $mirrorResponse = $client.PostAsync($PageUri, $selectContent).GetAwaiter().GetResult()
-        [void]$mirrorResponse.EnsureSuccessStatusCode()
-        $mirrorHtml = $mirrorResponse.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-        $mirrorResponse.Dispose()
-        $selectContent.Dispose()
-        $serverMatch = [regex]::Match($mirrorHtml, '(?is)name=["'']server_id["'']\s+value=["''](?<id>[0-9]+)["'']')
-        if (-not $serverMatch.Success) { throw 'TechPowerUp returned no live download mirrors.' }
+        try {
+            [void]$mirrorResponse.EnsureSuccessStatusCode()
+            $mirrorHtml = $mirrorResponse.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        } finally {
+            $mirrorResponse.Dispose()
+            $selectContent.Dispose()
+        }
+        $serverIds = @(
+            [regex]::Matches(
+                $mirrorHtml,
+                '(?is)(?:button|input)[^>]*name=["'']server_id["''][^>]*value=["''](?<id>[0-9]+)'
+            ) | ForEach-Object { $_.Groups['id'].Value } | Select-Object -Unique
+        )
+        if (-not $serverIds) { throw 'TechPowerUp returned no live download mirrors.' }
 
         Write-Host "  Requesting a fresh mirror URL..."
-        $request = New-Object Net.Http.HttpRequestMessage([Net.Http.HttpMethod]::Post, $PageUri)
-        $body = "id=&server_id=$($serverMatch.Groups['id'].Value)"
-        $request.Content = New-Object Net.Http.StringContent($body, [Text.Encoding]::UTF8, 'application/x-www-form-urlencoded')
-        $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-        try {
-            [void]$response.EnsureSuccessStatusCode()
-            $type = [string]$response.Content.Headers.ContentType.MediaType
-            if ($type -match 'text/html') { throw 'TechPowerUp returned HTML instead of the requested file.' }
-            $resolvedName = Get-FileNameFromResponse $response $PageUri
-            if (-not $resolvedName) { $resolvedName = $name }
-            return [pscustomobject]@{ Uri=[string]$response.RequestMessage.RequestUri; FileName=$resolvedName }
-        } finally { $response.Dispose(); $request.Dispose() }
+        foreach ($serverId in @($serverIds | Select-Object -First 8)) {
+            $request = $null
+            $response = $null
+            try {
+                $request = [Net.Http.HttpRequestMessage]::new(
+                    [Net.Http.HttpMethod]::Post,
+                    $PageUri
+                )
+                $request.Headers.Referrer = [Uri]$PageUri
+                [void]$request.Headers.TryAddWithoutValidation('Origin', 'https://www.techpowerup.com')
+                $body = "id=$versionId&server_id=$serverId"
+                $request.Content = [Net.Http.StringContent]::new(
+                    $body,
+                    [Text.Encoding]::UTF8,
+                    'application/x-www-form-urlencoded'
+                )
+                $response = $client.SendAsync(
+                    $request,
+                    [Net.Http.HttpCompletionOption]::ResponseHeadersRead
+                ).GetAwaiter().GetResult()
+                [void]$response.EnsureSuccessStatusCode()
+                $type = ''
+                if ($response.Content.Headers.ContentType) {
+                    $type = [string]$response.Content.Headers.ContentType.MediaType
+                }
+                if ($type -match 'text/html') {
+                    throw 'TechPowerUp returned HTML instead of the requested file.'
+                }
+                $resolvedName = Get-FileNameFromResponse $response $PageUri
+                if (-not $resolvedName) { $resolvedName = $name }
+                return [pscustomobject]@{ Uri=[string]$response.RequestMessage.RequestUri; FileName=$resolvedName }
+            }
+            catch {
+                Write-Verbose "TechPowerUp server $serverId failed: $($_.Exception.Message)"
+            }
+            finally {
+                if ($response) { $response.Dispose() }
+                if ($request) { $request.Dispose() }
+            }
+        }
+
+        throw 'No TechPowerUp mirror returned a file.'
     } finally { $client.Dispose() }
 }
 
 function Resolve-NvidiaDriver {
-    Write-Host "  Detecting the installed NVIDIA GPU..."
-    try {
-        $controllers = @(Get-CimInstance Win32_VideoController)
-    } catch {
-        if (Get-Command Get-WmiObject -ErrorAction SilentlyContinue) {
-            $controllers = @(Get-WmiObject Win32_VideoController)
-        } else { throw }
-    }
-    $gpu = $controllers | Where-Object { $_.Name -match '(?i)NVIDIA' } | Select-Object -First 1
-    if (-not $gpu) { throw 'No installed NVIDIA GPU was detected.' }
-    $gpuName = ([string]$gpu.Name -replace '(?i)^NVIDIA\s+', '').Trim()
-    Write-Host "  Detected: $gpuName"
-
-    $api = 'https://www.nvidia.com/Download/API/lookupValueSearch.aspx'
-    [xml]$productXml = Get-Text "${api}?TypeID=3" 30
-    $products = @($productXml.LookupValueSearch.LookupValues.LookupValue)
-    $product = $products | Where-Object {
-        $candidate = ([string]$_.Name -replace '(?i)^NVIDIA\s+', '').Trim()
-        $candidate -eq $gpuName
-    } | Select-Object -First 1
-    if (-not $product) {
-        $product = $products | Where-Object {
-            $candidate = ([string]$_.Name -replace '(?i)^NVIDIA\s+', '').Trim()
-            $candidate -like "*$gpuName*" -or $gpuName -like "*$candidate*"
-        } | Sort-Object { ([string]$_.Name).Length } -Descending | Select-Object -First 1
-    }
-    if (-not $product) { throw "NVIDIA API has no exact product match for: $gpuName" }
-    $pfid = [string]$product.Value
-    $psid = [string]$product.ParentID
-    if (-not $pfid -or -not $psid) { throw "NVIDIA API returned incomplete product IDs for: $gpuName" }
+    # Use a current GeForce product only as a catalog key. The installed GPU
+    # is intentionally not inspected: this item downloads a generic package.
+    $psid = '98'
+    $pfid = '942'
+    $osid = '135'
 
     Write-Host "  Querying the official NVIDIA Game Ready service..."
     $query = 'https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php'
-    $query += "?func=DriverManualLookup&psid=$psid&pfid=$pfid&osID=57&languageCode=1033"
+    $query += "?func=DriverManualLookup&psid=$psid&pfid=$pfid&osID=$osid&languageCode=1033"
     $query += '&beta=0&isWHQL=1&dltype=-1&dch=1&upCRD=0&qnf=0&sort1=0&numberOfResults=1'
-    $driverData = Get-Text $query 30 | ConvertFrom-Json
+    $driverData = Get-Text $query 60 | ConvertFrom-Json
     if ([string]$driverData.Success -ne '1' -or -not $driverData.IDS) {
-        throw "NVIDIA returned no Game Ready driver for $gpuName"
+        throw 'NVIDIA returned no generic Game Ready driver.'
     }
     $info = $driverData.IDS[0].downloadInfo
     $version = [string]$info.Version
@@ -334,10 +392,8 @@ function Resolve-NvidiaDriver {
         throw 'NVIDIA returned incomplete driver metadata.'
     }
     $name = [Uri]::UnescapeDataString([IO.Path]::GetFileName(([Uri]$uri).AbsolutePath))
-    Write-Host "  Current compatible Game Ready version: $version"
-    $asset = Test-AssetUrl $uri $name
-    if (-not $asset) { throw "The official NVIDIA URL did not return the driver: $uri" }
-    return $asset
+    Write-Host "  Latest generic Game Ready version: $version"
+    return [pscustomobject]@{ Uri=$uri; FileName=$name }
 }
 
 function Resolve-WagnardDdu([string]$PageUri) {
@@ -423,21 +479,200 @@ function Get-SafeFileName([string]$Name) {
     return $Name
 }
 
-function Save-HttpAsset([string]$Uri, [string]$Referrer, [string]$PartialPath, [int]$TimeoutSec = 30) {
-    $client = New-WebClient $TimeoutSec
-    $response = $null
+function Save-ResponseStream(
+    $Response,
+    [string]$PartialPath,
+    [int]$TimeoutSec,
+    [int]$ReadTimeoutSec,
+    [string]$Label,
+    [switch]$Append,
+    [int64]$InitialBytes = 0
+) {
+    $input = $null
+    $output = $null
+
     try {
-        if ($Referrer) { $client.DefaultRequestHeaders.Referrer = [Uri]$Referrer }
-        $response = $client.GetAsync($Uri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-        [void]$response.EnsureSuccessStatusCode()
-        $type = [string]$response.Content.Headers.ContentType.MediaType
-        if ($type -match 'text/html') { throw "The server returned HTML instead of a file ($type)." }
-        $input = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-        $output = [IO.File]::Create($PartialPath)
-        try { $input.CopyTo($output) } finally { $output.Dispose(); $input.Dispose() }
-    } finally {
-        if ($response) { $response.Dispose() }
-        $client.Dispose()
+        $contentLength = [int64]0
+        if ($Response.Content.Headers.ContentLength) {
+            $contentLength = [int64]$Response.Content.Headers.ContentLength
+        }
+
+        $input = $Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+        $fileMode = if ($Append) { [IO.FileMode]::Append } else { [IO.FileMode]::Create }
+        $output = [IO.File]::Open($PartialPath, $fileMode, [IO.FileAccess]::Write, [IO.FileShare]::None)
+
+        $buffer = New-Object -TypeName byte[] -ArgumentList (1024 * 1024)
+        $totalLength = [int64]0
+        if ($contentLength -gt 0) { $totalLength = $InitialBytes + $contentLength }
+        $downloaded = $InitialBytes
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $lastReport = [DateTime]::UtcNow
+
+        while ($true) {
+            if ($clock.Elapsed.TotalSeconds -gt $TimeoutSec) {
+                throw "Download exceeded timeout of ${TimeoutSec} seconds."
+            }
+
+            $cts = [Threading.CancellationTokenSource]::new($ReadTimeoutSec * 1000)
+            try {
+                $readTask = $input.ReadAsync($buffer, 0, $buffer.Length, $cts.Token)
+                if (-not $readTask.Wait($ReadTimeoutSec * 1000)) {
+                    $cts.Cancel()
+                    throw "No data received for ${ReadTimeoutSec} seconds."
+                }
+                $read = $readTask.GetAwaiter().GetResult()
+            }
+            finally {
+                $cts.Dispose()
+            }
+
+            if ($read -le 0) { break }
+
+            $output.Write($buffer, 0, $read)
+            $downloaded += $read
+
+            if (([DateTime]::UtcNow - $lastReport).TotalSeconds -ge 5) {
+                $rate = 0
+                if ($clock.Elapsed.TotalSeconds -gt 0) {
+                    $rate = $downloaded / 1MB / $clock.Elapsed.TotalSeconds
+                }
+
+                if ($totalLength -gt 0) {
+                    $percent = [Math]::Round(($downloaded * 100.0) / $totalLength, 1)
+                    Write-Host ("    {0}: {1:N1}% ({2:N1} MiB, {3:N2} MiB/s)" -f $Label, $percent, ($downloaded / 1MB), $rate)
+                }
+                else {
+                    Write-Host ("    {0}: {1:N1} MiB ({2:N2} MiB/s)" -f $Label, ($downloaded / 1MB), $rate)
+                }
+
+                $lastReport = [DateTime]::UtcNow
+            }
+        }
+
+        $output.Flush()
+        if ($downloaded -eq 0) { throw 'Downloaded file is empty.' }
+        if ($totalLength -gt 0 -and $downloaded -lt $totalLength) {
+            throw "Download ended early: received $downloaded of $totalLength bytes."
+        }
+        Write-Host ("    {0}: completed ({1:N1} MiB)" -f $Label, ($downloaded / 1MB))
+    }
+    finally {
+        if ($output) { $output.Dispose() }
+        if ($input) { $input.Dispose() }
+    }
+}
+
+function Save-HttpAsset(
+    [string]$Uri,
+    [string]$Referrer,
+    [string]$PartialPath,
+    [int]$TimeoutSec = $script:DownloadTimeoutSec,
+    [int]$Retries = $script:RetryCount,
+    [int]$ReadTimeoutSec = $script:ReadTimeoutSec
+) {
+    $parent = [IO.Path]::GetDirectoryName($PartialPath)
+
+    if ($parent) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+
+    for ($attempt = 1; $attempt -le $Retries; $attempt++) {
+        $existingBytes = [int64]0
+        if (Test-Path -LiteralPath $PartialPath) {
+            $existingBytes = [int64](Get-Item -LiteralPath $PartialPath).Length
+        }
+
+        # Use a short header timeout; the stream itself has a separate idle timeout.
+        $client = New-WebClient ([Math]::Min($TimeoutSec, $ReadTimeoutSec))
+        $request = $null
+        $response = $null
+        $status = 0
+        $contentRejected = $false
+        $rangeAccepted = $false
+        $startBytes = [int64]0
+
+        try {
+            if ($Referrer) {
+                $client.DefaultRequestHeaders.Referrer = [Uri]$Referrer
+            }
+            else {
+                Set-DownloadReferrer $client $Uri
+            }
+
+            $request = [Net.Http.HttpRequestMessage]::new(
+                [Net.Http.HttpMethod]::Get,
+                $Uri
+            )
+            if ($existingBytes -gt 0) {
+                [void]$request.Headers.TryAddWithoutValidation('Range', "bytes=$existingBytes-")
+            }
+
+            $response = $client.SendAsync(
+                $request,
+                [Net.Http.HttpCompletionOption]::ResponseHeadersRead
+            ).GetAwaiter().GetResult()
+
+            $status = [int]$response.StatusCode
+
+            if (-not $response.IsSuccessStatusCode) {
+                throw "HTTP $status $($response.ReasonPhrase)"
+            }
+
+            $type = ''
+            if ($response.Content.Headers.ContentType) {
+                $type = [string]$response.Content.Headers.ContentType.MediaType
+            }
+
+            if ($type -match '(?i)text/html') {
+                $contentRejected = $true
+                throw "Server returned HTML instead of a file: $type"
+            }
+
+            if ($existingBytes -gt 0 -and $status -eq 206) {
+                $contentRange = $response.Content.Headers.ContentRange
+                if ($contentRange -and $contentRange.From -ne $existingBytes) {
+                    throw "Server returned an unexpected resume offset: $($contentRange.From), expected $existingBytes."
+                }
+                $rangeAccepted = $true
+                $startBytes = $existingBytes
+            }
+
+            Save-ResponseStream -Response $response -PartialPath $PartialPath `
+                -TimeoutSec $TimeoutSec -ReadTimeoutSec $ReadTimeoutSec `
+                -Label ([IO.Path]::GetFileName($PartialPath)) `
+                -Append:$rangeAccepted -InitialBytes $startBytes
+
+            return
+        }
+        catch {
+            $transient = (
+                -not $contentRejected -and
+                (
+                    $status -eq 0 -or
+                    ($status -ge 200 -and $status -lt 300) -or
+                    $status -in @(408, 429) -or
+                    $status -ge 500
+                )
+            )
+
+            if (-not $transient -or $attempt -ge $Retries) {
+                throw
+            }
+
+            $delay = [Math]::Min(30, [int][Math]::Pow(2, $attempt))
+
+            Write-Warning (
+                "Download failed; retrying in $delay seconds. " +
+                "Attempt $attempt of ${Retries}: $($_.Exception.Message)"
+            )
+
+            Start-Sleep -Seconds $delay
+        }
+        finally {
+            if ($response) { $response.Dispose() }
+            if ($request) { $request.Dispose() }
+            $client.Dispose()
+        }
     }
 }
 
@@ -488,36 +723,30 @@ function Save-WinGetPackage([string]$PackageId, [string]$Version, [string]$Expec
 
 function Save-TechPowerUpAsset([string]$PackageId, [string]$Version, [string]$ExpectedName, [string[]]$MirrorUris, [string]$PageUri, [string]$FileRegex, [string]$PartialPath) {
     $failures = New-Object System.Collections.Generic.List[string]
-    Write-Host "  Downloading through Windows Package Manager..."
-    try {
-        Save-WinGetPackage $PackageId $Version $ExpectedName $PartialPath
-        return
-    } catch {
-        [void]$failures.Add("WinGet: $($_.Exception.Message)")
-        Write-Verbose "WinGet download failed: $($_.Exception.Message)"
-    }
-
-    Write-Host "  WinGet unavailable; trying official TechPowerUp CDN mirrors..."
-    foreach ($mirrorUri in @($MirrorUris | Select-Object -Unique)) {
+    if ($script:UseWinGet -and (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+        Write-Host "  Trying WinGet..."
         try {
-            Save-HttpAsset $mirrorUri $PageUri $PartialPath 10
+            Save-WinGetPackage $PackageId $Version $ExpectedName $PartialPath
             return
-        } catch {
-            if (Test-Path -LiteralPath $PartialPath) { Remove-Item -LiteralPath $PartialPath -Force }
-            $hostName = try { ([Uri]$mirrorUri).Host } catch { $mirrorUri }
-            [void]$failures.Add("${hostName}: $($_.Exception.Message)")
-            Write-Verbose "TechPowerUp mirror failed: $mirrorUri -- $($_.Exception.Message)"
+        }
+        catch {
+            [void]$failures.Add("WinGet: $($_.Exception.Message)")
+            Write-Verbose "WinGet download failed: $($_.Exception.Message)"
         }
     }
 
-    Write-Host "  CDN mirrors unavailable; trying a live TechPowerUp session..."
-    $handler = New-Object Net.Http.HttpClientHandler
+    Write-Host "  Opening a live TechPowerUp download session..."
+    $handler = [Net.Http.HttpClientHandler]::new()
     $handler.UseCookies = $true
-    $handler.CookieContainer = New-Object Net.CookieContainer
+    $handler.CookieContainer = [Net.CookieContainer]::new()
     $handler.AllowAutoRedirect = $true
-    $handler.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
-    $client = New-Object Net.Http.HttpClient($handler)
-    $client.Timeout = [TimeSpan]::FromSeconds(20)
+    $handler.AutomaticDecompression =
+        [Net.DecompressionMethods]::GZip -bor
+        [Net.DecompressionMethods]::Deflate
+    $client = [Net.Http.HttpClient]::new($handler)
+    # Page and form requests need a bounded header timeout. The file stream
+    # is handled separately by Save-ResponseStream.
+    $client.Timeout = [TimeSpan]::FromSeconds([Math]::Min(120, $script:ReadTimeoutSec))
     $client.DefaultRequestHeaders.UserAgent.ParseAdd($script:UserAgent)
     $client.DefaultRequestHeaders.AcceptLanguage.ParseAdd('en-US,en;q=0.9')
     try {
@@ -529,36 +758,86 @@ function Save-TechPowerUpAsset([string]$PackageId, [string]$Version, [string]$Ex
         $name = Get-LatestMatchingFileName $html $FileRegex
         if (-not $name) { throw "The current TechPowerUp file name was not found: $PageUri" }
 
-        $selectRequest = New-Object Net.Http.HttpRequestMessage([Net.Http.HttpMethod]::Post, $PageUri)
-        $selectRequest.Headers.Referrer = [Uri]$PageUri
-        [void]$selectRequest.Headers.TryAddWithoutValidation('Origin', 'https://www.techpowerup.com')
-        [void]$selectRequest.Headers.TryAddWithoutValidation('Upgrade-Insecure-Requests', '1')
-        $selectRequest.Content = New-Object Net.Http.StringContent('id=', [Text.Encoding]::UTF8)
-        $selectRequest.Content.Headers.ContentType = New-Object Net.Http.Headers.MediaTypeHeaderValue('application/x-www-form-urlencoded')
-        $mirrorResponse = $client.SendAsync($selectRequest).GetAwaiter().GetResult()
+        $escapedName = [regex]::Escape($name)
+        $idPattern = '(?is)<div\s+class=["'']filename["''][^>]*>\s*' +
+            $escapedName +
+            '\s*</div>.*?<form[^>]*download-version-form[^>]*>.*?<input[^>]*name=["'']id["''][^>]*value=["''](?<id>[0-9]+)'
+        $versionMatch = [regex]::Match($html, $idPattern)
+        if (-not $versionMatch.Success) {
+            throw "The current TechPowerUp version id was not found: $name"
+        }
+        $versionId = $versionMatch.Groups['id'].Value
+
+        $selectContent = [Net.Http.StringContent]::new(
+            "id=$versionId",
+            [Text.Encoding]::UTF8,
+            'application/x-www-form-urlencoded'
+        )
+        $mirrorResponse = $client.PostAsync($PageUri, $selectContent).GetAwaiter().GetResult()
         try {
             [void]$mirrorResponse.EnsureSuccessStatusCode()
             $mirrorHtml = $mirrorResponse.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-        } finally { $mirrorResponse.Dispose(); $selectRequest.Dispose() }
-        $serverMatch = [regex]::Match($mirrorHtml, '(?is)name=["'']server_id["'']\s+value=["''](?<id>[0-9]+)["'']')
-        if (-not $serverMatch.Success) { throw 'TechPowerUp returned no live mirrors.' }
+        } finally {
+            $mirrorResponse.Dispose()
+            $selectContent.Dispose()
+        }
+        $serverIds = @(
+            [regex]::Matches(
+                $mirrorHtml,
+                '(?is)(?:button|input)[^>]*name=["'']server_id["''][^>]*value=["''](?<id>[0-9]+)'
+            ) | ForEach-Object { $_.Groups['id'].Value } | Select-Object -Unique
+        )
+        if (-not $serverIds) { throw 'TechPowerUp returned no live mirrors.' }
 
-        $downloadRequest = New-Object Net.Http.HttpRequestMessage([Net.Http.HttpMethod]::Post, $PageUri)
-        $downloadRequest.Headers.Referrer = [Uri]$PageUri
-        [void]$downloadRequest.Headers.TryAddWithoutValidation('Origin', 'https://www.techpowerup.com')
-        [void]$downloadRequest.Headers.TryAddWithoutValidation('Upgrade-Insecure-Requests', '1')
-        $body = "id=&server_id=$($serverMatch.Groups['id'].Value)"
-        $downloadRequest.Content = New-Object Net.Http.StringContent($body, [Text.Encoding]::UTF8)
-        $downloadRequest.Content.Headers.ContentType = New-Object Net.Http.Headers.MediaTypeHeaderValue('application/x-www-form-urlencoded')
-        $downloadResponse = $client.SendAsync($downloadRequest, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-        try {
-            [void]$downloadResponse.EnsureSuccessStatusCode()
-            $type = [string]$downloadResponse.Content.Headers.ContentType.MediaType
-            if ($type -match 'text/html') { throw 'TechPowerUp returned HTML instead of a file.' }
-            $input = $downloadResponse.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-            $output = [IO.File]::Create($PartialPath)
-            try { $input.CopyTo($output) } finally { $output.Dispose(); $input.Dispose() }
-        } finally { $downloadResponse.Dispose(); $downloadRequest.Dispose() }
+        foreach ($serverId in @($serverIds | Select-Object -First 8)) {
+            $downloadRequest = $null
+            $downloadResponse = $null
+            try {
+                $downloadRequest = [Net.Http.HttpRequestMessage]::new(
+                    [Net.Http.HttpMethod]::Post,
+                    $PageUri
+                )
+                $downloadRequest.Headers.Referrer = [Uri]$PageUri
+                [void]$downloadRequest.Headers.TryAddWithoutValidation('Origin', 'https://www.techpowerup.com')
+                [void]$downloadRequest.Headers.TryAddWithoutValidation('Upgrade-Insecure-Requests', '1')
+                $body = "id=$versionId&server_id=$serverId"
+                $downloadRequest.Content = [Net.Http.StringContent]::new(
+                    $body,
+                    [Text.Encoding]::UTF8,
+                    'application/x-www-form-urlencoded'
+                )
+
+                $downloadResponse = $client.SendAsync(
+                    $downloadRequest,
+                    [Net.Http.HttpCompletionOption]::ResponseHeadersRead
+                ).GetAwaiter().GetResult()
+
+                [void]$downloadResponse.EnsureSuccessStatusCode()
+                $type = ''
+                if ($downloadResponse.Content.Headers.ContentType) {
+                    $type = [string]$downloadResponse.Content.Headers.ContentType.MediaType
+                }
+                if ($type -match 'text/html') {
+                    throw 'TechPowerUp returned HTML instead of a file.'
+                }
+
+                Save-ResponseStream $downloadResponse $PartialPath $script:DownloadTimeoutSec $script:ReadTimeoutSec $name
+                return
+            }
+            catch {
+                if (Test-Path -LiteralPath $PartialPath) {
+                    Remove-Item -LiteralPath $PartialPath -Force -ErrorAction SilentlyContinue
+                }
+                [void]$failures.Add("server ${serverId}: $($_.Exception.Message)")
+                Write-Verbose "TechPowerUp server $serverId failed: $($_.Exception.Message)"
+            }
+            finally {
+                if ($downloadResponse) { $downloadResponse.Dispose() }
+                if ($downloadRequest) { $downloadRequest.Dispose() }
+            }
+        }
+
+        throw 'No TechPowerUp mirror completed the download.'
     } catch {
         [void]$failures.Add("live session: $($_.Exception.Message)")
         throw "TechPowerUp download failed. $($failures -join ' | ')"
@@ -567,38 +846,31 @@ function Save-TechPowerUpAsset([string]$PackageId, [string]$Version, [string]$Ex
 
 function Save-Asset($Asset, [string]$Path) {
     $partial = "$Path.partial"
-    $response = $null
-    if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
-    if ($Asset.PSObject.Properties['TechPowerUpPage']) {
-        try {
-            Save-TechPowerUpAsset $Asset.TechPowerUpPackageId $Asset.TechPowerUpVersion $Asset.FileName $Asset.TechPowerUpMirrors $Asset.TechPowerUpPage $Asset.TechPowerUpPattern $partial
-            Move-Item -LiteralPath $partial -Destination $Path -Force
-            return
-        } finally {
-            if (-not $KeepPartialFiles -and (Test-Path -LiteralPath $partial)) { Remove-Item -LiteralPath $partial -Force }
-        }
+
+    if ((Test-Path -LiteralPath $partial) -and -not $KeepPartialFiles) {
+        Remove-Item -LiteralPath $partial -Force
     }
-    $client = New-WebClient
+
     try {
-        Set-DownloadReferrer $client $Asset.Uri
-        $response = $client.GetAsync($Asset.Uri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
-        [void]$response.EnsureSuccessStatusCode()
-        $type = [string]$response.Content.Headers.ContentType.MediaType
-        if ($type -match 'text/html') { throw "The server returned HTML instead of a file ($type)." }
-        $input = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-        $output = [IO.File]::Create($partial)
-        try { $input.CopyTo($output) } finally { $output.Dispose(); $input.Dispose() }
+        if ($Asset.PSObject.Properties['TechPowerUpPage']) {
+            Save-TechPowerUpAsset $Asset.TechPowerUpPackageId $Asset.TechPowerUpVersion $Asset.FileName $Asset.TechPowerUpMirrors $Asset.TechPowerUpPage $Asset.TechPowerUpPattern $partial
+        }
+        else {
+            Save-HttpAsset ([string]$Asset.Uri) $null $partial
+        }
+
         Move-Item -LiteralPath $partial -Destination $Path -Force
-    } finally {
-        if ($response) { $response.Dispose() }
-        $client.Dispose()
-        if (-not $KeepPartialFiles -and (Test-Path -LiteralPath $partial)) { Remove-Item -LiteralPath $partial -Force }
+    }
+    finally {
+        if (-not $KeepPartialFiles -and (Test-Path -LiteralPath $partial)) {
+            Remove-Item -LiteralPath $partial -Force
+        }
     }
 }
 
 $catalog = @(
     [pscustomobject]@{ Name='NVCleanstall'; Provider='TpuManifest'; Source='https://www.techpowerup.com/download/techpowerup-nvcleanstall/'; ManifestId='TechPowerUp.NVCleanstall'; Pattern='(?i)NVCleanstall_[0-9.]+\.exe'; FileName=$null },
-    [pscustomobject]@{ Name='NVIDIA GeForce Driver'; Provider='Nvidia'; Source='https://www.techpowerup.com/download/nvidia-geforce-graphics-drivers/'; Pattern='(?i)desktop-win10-win11-64bit.*\.exe'; FileName=$null },
+    [pscustomobject]@{ Name='NVIDIA GeForce Driver'; Provider='Nvidia'; Source='https://www.nvidia.com/en-us/drivers/'; Pattern='(?i)desktop-win10-win11-64bit.*\.exe'; FileName=$null },
     [pscustomobject]@{ Name='Visual C++ Runtimes All-in-One'; Provider='GitHub'; Source='abbodi1406/vcredist'; Pattern='(?i)VisualCppRedist_AIO_x86_x64\.exe$'; FileName=$null },
     [pscustomobject]@{ Name='Display Driver Uninstaller (DDU)'; Provider='DDU'; Source='https://www.techpowerup.com/download/display-driver-uninstaller-ddu/'; Pattern='(?i)(ddu|display.driver.uninstaller).*\.(exe|zip)'; FileName=$null },
     [pscustomobject]@{ Name='AMD Ryzen Chipset Drivers'; Provider='AMD'; Source='https://www.techpowerup.com/download/amd-ryzen-chipset-drivers/'; Pattern='(?i)amd.*chipset.*\.exe'; FileName=$null },
@@ -607,6 +879,7 @@ $catalog = @(
     [pscustomobject]@{ Name='NVIDIA Profile Inspector'; Provider='GitHub'; Source='Orbmu2k/nvidiaProfileInspector'; Pattern='(?i)nvidiaprofileinspector.*\.zip$'; FileName=$null },
     [pscustomobject]@{ Name='Fan Control'; Provider='GitHub'; Source='Rem0o/FanControl.Releases'; Pattern='(?i)^FanControl_[0-9]+_net_4_8_Installer\.exe$'; FileName=$null },
     [pscustomobject]@{ Name='Focusrite Control 2 (Scarlett Solo 3rd Gen)'; Provider='Focusrite2'; Source='https://downloads.focusrite.com/focusrite/scarlett-3rd-gen/scarlett-solo-3rd-gen'; ReleaseNotes='https://support.focusrite.com/hc/en-gb/articles/13289679039378-Focusrite-Control-2-Release-Notes'; Pattern='(?i)focusrite[._ -]*control[._ -]*2.*\.exe(?:\?|$)'; FileName=$null },
+    [pscustomobject]@{ Name='L-Connect 3 x OpenRGB (Beta)'; Provider='Page'; Source='https://lian-li.com/l-connect-3-x-openrgb/'; Pattern='(?i)l-connect(?:%20|[ ._-])*3.*openrgb.*\.exe(?:\?|$)'; FileName=$null },
     [pscustomobject]@{ Name='Flydigi Game Center'; Provider='Page'; Source='https://shops.flydigi.com/pages/game-center'; Pattern='(?i)(flydigi|game.center|space).*\.exe'; FileName=$null },
     [pscustomobject]@{ Name='Discord'; Provider='Direct'; Source='https://discord.com/api/download?platform=win'; Pattern=$null; FileName='DiscordSetup.exe' },
     [pscustomobject]@{ Name='Steam'; Provider='Direct'; Source='https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe'; Pattern=$null; FileName='SteamSetup.exe' },
@@ -652,8 +925,17 @@ $results = foreach ($item in $selected) {
         }
         [pscustomobject]@{ Name=$item.Name; Status='OK'; File=$fileName; Uri=$asset.Uri; SHA256=$hash; Signature=$signature }
     } catch {
-        Write-Warning "[$($item.Name)] $($_.Exception.Message)"
-        [pscustomobject]@{ Name=$item.Name; Status='ERROR'; File=$null; Uri=$item.Source; SHA256=$null; Signature=$null }
+        $errorMessage = $_.Exception.Message
+
+        Write-Warning "[$($item.Name)] $errorMessage"
+        [pscustomobject]@{
+            Name=$item.Name
+            Status='ERROR'
+            File=$null
+            Uri=$item.Source
+            SHA256=$null
+            Signature=$null
+        }
     }
 }
 
